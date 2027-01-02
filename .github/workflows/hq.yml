@@ -1,0 +1,38 @@
+name: Deploy HQ page (Cloudflare Pages)
+# Publishes hq/ as its own Cloudflare Pages site. Separate from EdgeBot's site and gate.
+on:
+  push:
+    branches: [main]
+    paths: ["hq/**", ".github/workflows/hq.yml"]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+concurrency:
+  group: hq-deploy
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CLOUDFARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      PROJECT: three-offices-hq
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Account
+        run: |
+          if [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            id=$(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" | curl -s -H @- "https://api.cloudflare.com/client/v4/accounts?per_page=5" | jq -r '.result[0].id // empty')
+            [ -n "$id" ] || { echo "::error::Couldn't find the Cloudflare account."; exit 1; }
+            echo "CLOUDFLARE_ACCOUNT_ID=$id" >> "$GITHUB_ENV"
+          fi
+      - name: Create project (first time) and deploy
+        run: |
+          npx --yes wrangler@4 pages project create "$PROJECT" --production-branch main > create.log 2>&1 || grep -qi "already exists\|8000002" create.log || tail -8 create.log | sed 's/^/::warning::create: /'
+          npx --yes wrangler@4 pages deploy hq --project-name "$PROJECT" --branch main --commit-dirty=true > deploy.log 2>&1 || { tail -15 deploy.log | sed 's/^/::error::/'; exit 1; }
+          sub=$(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" | curl -s -H @- "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT" | jq -r '.result.subdomain // empty')
+          sleep 10
+          echo "::notice::HQ address: https://$sub (HTTP $(curl -s -o /tmp/x -w '%{http_code}' "https://$sub/"), $(grep -o '<title>[^<]*' /tmp/x | head -1))"
